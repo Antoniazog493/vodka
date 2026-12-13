@@ -6919,3 +6919,63 @@ mod wide_chunk_tests {
         assert_eq!(after.load(Ordering::Relaxed), 16);
     }
 }
+
+#[cfg(test)]
+mod cleared_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// `copies` (to, from, length) run on a queue of the test's and waited for.
+    fn run(host: &crate::host::Host, copies: &[(&ID3D12Resource, &ID3D12Resource, u64)]) {
+        // SAFETY: plain creation and calls on live objects, all held through the wait.
+        unsafe {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&desc).unwrap();
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).unwrap();
+            for &(to, from, len) in copies {
+                list.CopyBufferRegion(to, 0, from, 0, len);
+            }
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            // No event: returns once the fence is there.
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            host.device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn a_copy_placed_where_a_former_one_was_is_sent_zeros_first() {
+        const LEN: u64 = 1 << 16;
+        let host = crate::host::host().expect("a host");
+        let (up, data) = host.shared_buffer(crate::hostmem::Pool::Copies, LEN).unwrap();
+        let (back, seen) = host.shared_buffer(crate::hostmem::Pool::Copies, LEN).unwrap();
+        // SAFETY: the buffers' mappings, `LEN` bytes each, read once the copies have run.
+        let seen = || unsafe { std::slice::from_raw_parts(seen, LEN as usize) };
+        unsafe { std::ptr::write_bytes(data, 0xAB, LEN as usize) };
+
+        let first = cleared(Shadow::owned_copy(0x7000_0000, LEN, false).unwrap());
+        assert!(!first.stale && !owned_sends_waiting(), "a new range is zeroed already");
+        let at = first.gpu;
+        run(host, &[(&first.buffer, &up, LEN)]);
+        drop(first);
+
+        // Its range again, with what the former copy left there.
+        let again = cleared(Shadow::owned_copy(0x7100_0000, LEN, false).unwrap());
+        assert!(again.stale && again.gpu == at);
+        run(host, &[(&back, &again.buffer, LEN)]);
+        assert!(seen().iter().all(|&b| b == 0xAB));
+
+        // What goes ahead of the next submission clears it.
+        let sends = owned_sends(1);
+        let copies: Vec<_> = sends.iter().map(|s| (&s.copy.buffer, &s.upload, s.len)).collect();
+        assert_eq!(copies.len(), 1);
+        run(host, &copies);
+        run(host, &[(&back, &again.buffer, LEN)]);
+        assert!(seen().iter().all(|&b| b == 0));
+    }
+}
