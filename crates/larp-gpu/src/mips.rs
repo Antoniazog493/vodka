@@ -2185,6 +2185,38 @@ const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// Frames without a look once every texture of the sparse heaps was refused.
+const COMPACT_REST: u64 = 60;
+
+/// The textures refused a place, passed over until all were tried: a look
+/// ends at its [`COMPACT_MOST_REFUSED`]th, and the same ones come first in the
+/// next. With all tried, the looks rest [`COMPACT_REST`] frames, each being a
+/// pass over every handle under their lock.
+#[derive(Default)]
+struct Refused {
+    /// By address, only to pass over: one reused by another texture makes
+    /// that one wait for the next round.
+    tried: BTreeSet<usize>,
+    rest_until: u64,
+}
+
+static REFUSED: Mutex<Refused> = Mutex::new(Refused { tried: BTreeSet::new(), rest_until: 0 });
+
+impl Refused {
+    fn resting(&self, frame: u64) -> bool {
+        frame < self.rest_until
+    }
+
+    /// `order` without the textures tried; with none left the round is over.
+    fn left<T>(&mut self, order: Vec<T>, key: impl Fn(&T) -> usize, frame: u64) -> Vec<T> {
+        let left: Vec<T> = order.into_iter().filter(|g| !self.tried.contains(&key(g))).collect();
+        if left.is_empty() {
+            self.tried.clear();
+            self.rest_until = frame + COMPACT_REST;
+        }
+        left
+    }
+}
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2234,6 +2266,9 @@ fn check_compaction() {
     });
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
+    if REFUSED.lock().unwrap_or_else(|e| e.into_inner()).resting(crate::frame::current()) {
+        return;
+    }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
@@ -2312,6 +2347,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    let key = |g: &Group| Arc::as_ptr(&g.hosted) as usize;
+    let mut refusals = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let order = refusals.left(order, key, frame);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
@@ -2321,6 +2359,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
             refused += 1;
+            refusals.tried.insert(key(&g));
             COMPACTED[3].fetch_add(1, Relaxed);
             continue;
         };
@@ -3627,6 +3666,21 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{compaction_pressure, kept_limit};
+
+    #[test]
+    fn refused_textures_let_the_others_be_tried_and_then_the_looks_rest() {
+        let mut refused = super::Refused::default();
+        let sparse = || vec![1usize, 2, 3];
+        assert_eq!(refused.left(sparse(), |&k| k, 10), [1, 2, 3]);
+        refused.tried.extend([1, 2]);
+        assert_eq!(refused.left(sparse(), |&k| k, 11), [3]);
+        assert!(!refused.resting(11));
+        refused.tried.insert(3);
+        assert!(refused.left(sparse(), |&k| k, 12).is_empty());
+        assert!(refused.resting(11 + super::COMPACT_REST) && !refused.resting(12 + super::COMPACT_REST));
+        // The next round starts over.
+        assert_eq!(refused.left(sparse(), |&k| k, 100), [1, 2, 3]);
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
