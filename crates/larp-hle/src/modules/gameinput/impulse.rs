@@ -10,24 +10,23 @@
 //! that mapping is from larpcity/larp#2421, by ReaperOQ.
 //!
 //! The levels go to Windows' own driver of the pad, in the message XInput
-//! sends it ([`SET_STATE`]). XInput always leaves the two trigger levels in it
-//! at 0, and SDL reports no trigger motors for a pad it reads through XInput (a
-//! Series pad over Bluetooth). Windows.Gaming.Input sends all four, but drops
-//! them without an error until it has seen the window come to the front, which
-//! took it over ten seconds in a test. One message sets all four motors, so
-//! while a pad is driven here its body motors are too.
+//! sends it ([`SET_STATE`]) with the four bytes more the driver takes the
+//! trigger levels in. It reads a message without them as triggers at 0, so
+//! while a pad is driven here its body motors are too: XInput's would still
+//! the triggers. SDL reports no trigger motors for a pad it reads through
+//! XInput (a Series pad over Bluetooth). Windows.Gaming.Input sends all four,
+//! but drops them without an error until it has seen the window come to the
+//! front, which took it over ten seconds in a test.
 
-use std::ptr::{null, null_mut};
+use std::ffi::OsString;
+use std::fs::File;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawHandle;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
@@ -36,8 +35,6 @@ use super::ps5_trigger::Intensity;
 
 /// The device interface of every pad XInput reads (`GUID_DEVINTERFACE_XUSB`).
 const XUSB: GUID = GUID::from_u128(0xec87f1e3_c13b_4100_b5f7_8b84d54260cb);
-/// Asks the driver about the pad: 12 bytes, its vendor and product at 8 and 10.
-const GET_INFORMATION: u32 = 0x8000_6000;
 /// Sets the pad's motors; the message is [`message`]'s.
 const SET_STATE: u32 = 0x8000_A010;
 
@@ -172,8 +169,8 @@ impl Motors {
         self.looked = Some(Instant::now());
         self.pads = playstation::device_paths(&XUSB)
             .iter()
+            .filter(|path| has_trigger_motors(path))
             .filter_map(|path| Pad::open(path))
-            .filter(|pad| pad.ids().is_some_and(|(vendor, product)| has_trigger_motors(vendor, product)))
             .collect();
         let counted = (host_pads, self.pads.len());
         if std::mem::replace(&mut self.counted, counted) != counted {
@@ -188,81 +185,48 @@ impl Motors {
 }
 
 /// An open pad of Windows' driver.
-struct Pad(HANDLE);
-
-// SAFETY: a file handle, which any thread may use.
-unsafe impl Send for Pad {}
-
-impl Drop for Pad {
-    fn drop(&mut self) {
-        // SAFETY: opened by [`Pad::open`], closed once.
-        unsafe { CloseHandle(self.0) };
-    }
-}
+struct Pad(File);
 
 impl Pad {
     fn open(path: &[u16]) -> Option<Pad> {
-        let name: Vec<u16> = path.iter().copied().chain([0]).collect();
-        // SAFETY: a terminated path; no security attributes or template.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                null(),
-                OPEN_EXISTING,
-                0,
-                null_mut(),
-            )
-        };
-        (handle != INVALID_HANDLE_VALUE).then_some(Pad(handle))
-    }
-
-    /// The bytes the driver answered `code` with; `None` when it refused.
-    fn ask(&self, code: u32, input: &[u8], output: &mut [u8]) -> Option<usize> {
-        let mut got = 0;
-        // SAFETY: an open device and buffers of the sizes given.
-        let done = unsafe {
-            DeviceIoControl(
-                self.0,
-                code,
-                input.as_ptr().cast(),
-                input.len() as u32,
-                output.as_mut_ptr().cast(),
-                output.len() as u32,
-                &mut got,
-                null_mut(),
-            )
-        };
-        (done != 0).then_some(got as usize)
-    }
-
-    /// The vendor and product.
-    fn ids(&self) -> Option<(u16, u16)> {
-        let mut info = [0; 12];
-        let whole = self.ask(GET_INFORMATION, &[], &mut info)? == info.len();
-        let word = |at| u16::from_le_bytes([info[at], info[at + 1]]);
-        whole.then(|| (word(8), word(10)))
+        File::options().read(true).write(true).open(OsString::from_wide(path)).ok().map(Pad)
     }
 
     /// Whether the driver took the levels.
     fn set(&self, levels: Levels) -> bool {
-        self.ask(SET_STATE, &message(levels), &mut []).is_some()
+        let message = message(levels);
+        // SAFETY: an open device and a message of the size given; nothing is
+        // answered but the count.
+        unsafe {
+            DeviceIoControl(
+                self.0.as_raw_handle(),
+                SET_STATE,
+                message.as_ptr().cast(),
+                message.len() as u32,
+                null_mut(),
+                0,
+                &mut 0,
+                null_mut(),
+            ) != 0
+        }
     }
 }
 
-/// The driver's message that sets the motors to `levels` (what XInput and
-/// Windows.Gaming.Input send it).
+/// The driver's message that sets the motors to `levels`.
 fn message([low, high, left, right]: Levels) -> [u8; 9] {
     // The pad's index on its device, its light (unused), the body motors; 2:
     // the motors are set; two bytes always 1; the trigger motors.
     [0, 0, low, high, 2, 1, 1, left, right]
 }
 
-/// Whether a pad of XInput's has trigger motors: all but the Xbox 360's, and
-/// the virtual pads that stand for one (DS4Windows, ViGEm).
-fn has_trigger_motors(vendor: u16, product: u16) -> bool {
-    vendor != 0x045E || !matches!(product, 0x028E | 0x028F | 0x0291 | 0x02A0 | 0x02A1 | 0x0719)
+/// Whether the pad at `path` is an Xbox One or Series one, by the driver that
+/// has it, so that no other is opened. Theirs (`xinputhid`) has them as HID
+/// devices, whether on USB, the wireless adapter or Bluetooth, and licensed
+/// pads of their protocol too. The Xbox 360's (`xusb22`) has its own as USB
+/// devices: those pads, others' of that protocol, and the virtual ones that
+/// stand for one (ViGEm, so DS4Windows).
+fn has_trigger_motors(path: &[u16]) -> bool {
+    String::from_utf16_lossy(path).to_ascii_lowercase().starts_with(r"\\?\hid#")
 }
 
 /// A trigger motor's level, 0 to 1, for DualSense effect `effect` with the
@@ -349,13 +313,17 @@ mod tests {
     }
 
     #[test]
-    fn only_xbox_360_pads_lack_trigger_motors() {
-        assert!(has_trigger_motors(0x045E, 0x0B13)); // Series, Bluetooth
-        assert!(has_trigger_motors(0x045E, 0x0B12)); // Series, USB
-        assert!(has_trigger_motors(0x045E, 0x02EA)); // One S
-        assert!(has_trigger_motors(0x20D6, 0x2009)); // a licensed pad
-        assert!(!has_trigger_motors(0x045E, 0x028E)); // 360, ViGEm
-        assert!(!has_trigger_motors(0x045E, 0x02A1)); // 360 wireless
+    fn only_the_pads_of_the_xbox_one_driver_have_trigger_motors() {
+        let has = |path: &str| has_trigger_motors(&path.encode_utf16().collect::<Vec<_>>());
+        // USB and the wireless adapter, whatever the pad; Bluetooth.
+        assert!(has(r"\\?\hid#vid_045e&pid_02ff&ig_00#7&0&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"));
+        assert!(has(
+            r"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}&Dev&VID_045e&PID_0b13&REV_0523&0&IG_00#9&0&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"
+        ));
+        // An Xbox 360 pad, a virtual one, and another maker's of that protocol.
+        assert!(!has(r"\\?\usb#vid_045e&pid_028e#01#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"));
+        assert!(!has(r"\\?\usb#vid_046d&pid_c21d#0#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"));
+        assert!(!has(""));
     }
 
     #[test]
